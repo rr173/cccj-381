@@ -1,0 +1,19 @@
+{
+  "fixture": {
+    "shuttles": [
+      {"id": "S1", "color": "R", "position": 0, "thread": 3, "capacity": 5},
+      {"id": "S2", "color": "R", "position": 4, "thread": 3, "capacity": 5}
+    ],
+    "gates": [
+      {"id": "G1", "shuttle": "S1", "src": 0, "dst": 1, "beats": [1, 2, 3, 4]},
+      {"id": "G2", "shuttle": "S1", "src": 1, "dst": 2, "beats": [3, 4]},
+      {"id": "G3", "shuttle": "S2", "src": 4, "dst": 3, "beats": [1, 2, 3, 4]},
+      {"id": "G4", "shuttle": "S2", "src": 3, "dst": 2, "beats": [3, 4]}
+    ],
+    "conflicts": [["G1", "G4"]]
+  },
+  "pattern": [
+    [[1, "R"], [3, "R"]],
+    [[2, "R"]]
+  ]
+}
