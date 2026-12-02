@@ -1,2 +1,2 @@
-"""织造工坊实训机：按拍排梭与断点继续后端。"""
-__all__ = ["model", "solver", "session", "brute", "server"]
+"""织造工坊实训机：按拍排梭与断点继续后端，外加裁样业务。"""
+__all__ = ["model", "solver", "session", "brute", "cutting", "server"]

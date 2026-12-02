@@ -1,10 +1,10 @@
 """本地 HTTP 适配器（不接硬件）。
 
-路由：
+织机路由：
   POST /sessions                       创建会话并下达初始计划
   GET  /sessions/{id}/progress         实作进度
   GET  /sessions/{id}/recovery         恢复方案查询
-  POST /sessions/{id}/dispatch         计划下一拍下达（计划下达不算已织）
+  POST /sessions/{id}/dispatch        计划下一拍下达（计划下达不算已织）
   POST /sessions/{id}/receipts         逐拍实际回执
   POST /sessions/{id}/pause            暂停（带至末拍的完整累计实况）
   POST /sessions/{id}/swap             暂停态换梭
@@ -14,10 +14,25 @@
   POST /crosscheck                     小织机穷举对照
   POST /solve                          只做一次性排梭求解
   GET  /health                         健康检查
+
+裁样路由（loom.cutting）：
+  POST /rolls                          登记布卷（指定已完成会话 + 矩形格图）
+  GET  /rolls                          布卷列表
+  GET  /rolls/{id}                     布卷详情（格图/颜色快照/疵区）
+  POST /rolls/{id}/defects             报矩形疵区（撤销占用/隔离裁出）
+  POST /orders                         建订单（按顺序列样片颜色图与留边）
+  GET  /orders                         订单列表
+  GET  /orders/{id}                    订单查询（每份状态、未结案裁切单、隔离记录）
+  POST /orders/{id}/arrange           补排：最多份数 + 字典序落点
+  POST /tickets                        凭占用领裁切单（可带客户端编号幂等）
+  GET  /tickets/{id}                   裁切单查询
+  POST /tickets/{id}/report            报告 cut / uncut（同编号同结果重送幂等）
+  GET  /quarantine                     已隔离裁出记录查询
 """
 from __future__ import annotations
 
 import json
+import os
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -25,15 +40,22 @@ from typing import Any, Callable, Dict, Tuple
 from urllib.parse import urlparse
 
 from .brute import brute_force, crosscheck_random
+from .cutting import CutError, CuttingService
 from .model import LoomError, parse_fixture, parse_pattern
 from .session import InfeasibleError, Session
 from .solver import solve
 
+REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+DEFAULT_DATA_DIR = os.path.join(REPO_ROOT, "data")
+
 
 class ServerState:
-    def __init__(self) -> None:
+    def __init__(self, data_dir: str | None = None) -> None:
         self.lock = threading.RLock()
         self.sessions: Dict[str, Session] = {}
+        # data_dir=None 时裁样状态只在内存（测试用）；给目录则原子落盘，
+        # 重启后从 cutting_state.json 恢复全部已受理裁样业务。
+        self.cutting = CuttingService(data_dir=data_dir)
 
 
 STATE = ServerState()
@@ -48,7 +70,7 @@ def _json_error(status: int, message: str, extra: dict | None = None
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "WeavingLoom/1.0"
+    server_version = "WeavingLoom/1.1"
 
     def log_message(self, fmt: str, *args: Any) -> None:  # 安静
         return
@@ -84,12 +106,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _route(self, method: str) -> None:
         path = urlparse(self.path).path.rstrip("/") or "/"
+        state: ServerState = getattr(self.server, "state", STATE)
         try:
             data = self._read_json() if method == "POST" else {}
-            with STATE.lock:
-                status, body = self._dispatch(method, path, data)
+            with state.lock:
+                status, body = self._dispatch(method, path, data, state)
         except InfeasibleError as exc:
             status, body = 422, {"error": str(exc), "blocker": exc.blocker}
+        except CutError as exc:
+            status, body = exc.status, {"error": str(exc)}
         except LoomError as exc:
             status, body = 400, {"error": str(exc)}
         except (TypeError, ValueError) as exc:
@@ -98,21 +123,104 @@ class Handler(BaseHTTPRequestHandler):
             status, body = 500, {"error": f"内部错误: {exc}"}
         self._send(status, body)
 
-    def _get_session(self, sid: str) -> Session:
-        sess = STATE.sessions.get(sid)
+    def _get_session(self, state: ServerState, sid: str) -> Session:
+        sess = state.sessions.get(sid)
         if sess is None:
             raise LoomError(f"会话不存在: {sid}")
         return sess
 
-    def _dispatch(self, method: str, path: str, data: dict
-                  ) -> Tuple[int, Any]:
+    def _dispatch(self, method: str, path: str, data: dict,
+                  state: ServerState) -> Tuple[int, Any]:
+        cut = state.cutting
+
         if method == "GET" and path == "/health":
             return 200, {"status": "ok",
-                         "sessions": len(STATE.sessions)}
+                         "sessions": len(state.sessions),
+                         "rolls": len(cut.rolls),
+                         "orders": len(cut.orders),
+                         "tickets": len(cut.tickets),
+                         "persistence": cut.data_dir or "memory"}
 
+        # -------------------------------------------------------- 裁样：布卷
+        if method == "POST" and path == "/rolls":
+            sid = str(data.get("session_id") or "")
+            if not sid:
+                raise CutError("登记布卷必须指定 session_id")
+            sess = state.sessions.get(sid)
+            if sess is None:
+                raise CutError(f"织机会话不存在: {sid}", status=404)
+            roll = cut.register_roll(
+                sess, data.get("grid"), roll_id=data.get("id"))
+            return 201, cut.roll_view(roll)
+
+        if method == "GET" and path == "/rolls":
+            return 200, {"rolls": cut.list_rolls()}
+
+        parts = [p for p in path.split("/") if p]
+
+        if len(parts) == 2 and parts[0] == "rolls":
+            rid = parts[1]
+            if method == "GET":
+                return 200, cut.roll_detail(rid)
+            return _json_error(405, f"{path} 只支持 GET")
+
+        if len(parts) == 3 and parts[0] == "rolls" and parts[2] == "defects":
+            rid = parts[1]
+            if method != "POST":
+                return _json_error(405, f"{path} 只支持 POST")
+            return 201, cut.add_defect(rid, data)
+
+        # -------------------------------------------------------- 裁样：订单
+        if method == "POST" and path == "/orders":
+            order = cut.create_order(data.get("items"),
+                                     order_id=data.get("id"))
+            return 201, cut.order_view(order)
+
+        if method == "GET" and path == "/orders":
+            return 200, {"orders": cut.list_orders()}
+
+        if len(parts) == 2 and parts[0] == "orders":
+            oid = parts[1]
+            if method == "GET":
+                return 200, cut.order_detail(oid)
+            return _json_error(405, f"{path} 只支持 GET")
+
+        if (len(parts) == 3 and parts[0] == "orders"
+                and parts[2] == "arrange"):
+            oid = parts[1]
+            if method != "POST":
+                return _json_error(405, f"{path} 只支持 POST")
+            return 200, cut.arrange(oid)
+
+        # -------------------------------------------------------- 裁样：裁切单
+        if method == "POST" and path == "/tickets":
+            occ_id = data.get("occupancy_id")
+            if not occ_id:
+                raise CutError("领单必须指定 occupancy_id（补排返回的具体占用）")
+            ticket, replayed = cut.claim(
+                str(occ_id), ticket_id=data.get("ticket_id"))
+            return (200 if replayed else 201), cut.ticket_view(ticket)
+
+        if len(parts) == 2 and parts[0] == "tickets":
+            tid = parts[1]
+            if method == "GET":
+                return 200, cut.ticket_detail(tid)
+            return _json_error(405, f"{path} 只支持 GET")
+
+        if (len(parts) == 3 and parts[0] == "tickets"
+                and parts[2] == "report"):
+            tid = parts[1]
+            if method != "POST":
+                return _json_error(405, f"{path} 只支持 POST")
+            return 200, cut.report(tid, str(data.get("result") or ""))
+
+        if method == "GET" and path == "/quarantine":
+            return 200, {"quarantined_cuts": cut.quarantined()}
+
+        # -------------------------------------------------------- 织机既有路由
         if method == "POST" and path == "/sessions":
             sid = str(data.get("id") or uuid.uuid4().hex[:12])
-            if sid in STATE.sessions:
+            if sid in state.sessions:
                 return _json_error(409, f"会话 ID 已存在: {sid}")
             horizon = data.get("horizon")
             try:
@@ -121,7 +229,7 @@ class Handler(BaseHTTPRequestHandler):
                                else None)
             except KeyError as exc:
                 raise LoomError(f"缺少字段 {exc}")
-            STATE.sessions[sid] = sess
+            state.sessions[sid] = sess
             plan = sess.current_plan()
             return 201, {"session_id": sid,
                          "status": sess.status,
@@ -151,10 +259,9 @@ class Handler(BaseHTTPRequestHandler):
                 return (200 if ok else 409), {"passed": ok, "detail": detail}
             return 200, crosscheck_random(iterations=iters, seed=seed)
 
-        parts = [p for p in path.split("/") if p]
         if len(parts) == 3 and parts[0] == "sessions":
             sid, sub = parts[1], parts[2]
-            sess = self._get_session(sid)
+            sess = self._get_session(state, sid)
             routes: Dict[str, Tuple[str, Callable[[], Any]]] = {
                 "progress": ("GET", lambda: sess.progress()),
                 "recovery": ("GET", lambda: sess.recovery()),
@@ -180,19 +287,38 @@ class Handler(BaseHTTPRequestHandler):
         return _json_error(404, f"没有路由 {method} {path}")
 
 
-def make_server(host: str = "127.0.0.1", port: int = 8080
-                ) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), Handler)
+class WorkshopHTTPServer(ThreadingHTTPServer):
+    """线程化本地服务；放大监听 backlog 以承受裁床并发抢单突发。
+
+    标准库默认 ``request_queue_size=5``，在 20+ 线程同时领单的连接突发下
+    会撑满已完成握手队列，内核可能直接 RST 个别连接（客户端表现为
+    ConnectionResetError）。本地工坊场景把 backlog 提到 256。
+    """
+
+    request_queue_size = 256
+    daemon_threads = True
+
+
+def make_server(host: str = "127.0.0.1", port: int = 8080,
+                data_dir: str | None = None) -> ThreadingHTTPServer:
+    httpd = WorkshopHTTPServer((host, port), Handler)
+    httpd.state = ServerState(data_dir=data_dir)  # type: ignore[attr-defined]
+    return httpd
 
 
 def main() -> None:
     import argparse
-    ap = argparse.ArgumentParser(description="织造工坊实训机排梭后端")
+    ap = argparse.ArgumentParser(description="织造工坊实训机：排梭与裁样后端")
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--data-dir", default=os.environ.get("WEAVING_CUT_DATA",
+                                                        DEFAULT_DATA_DIR),
+                   help="裁样业务持久化目录（重启恢复）；"
+                        "也可用环境变量 WEAVING_CUT_DATA")
     args = ap.parse_args()
-    httpd = make_server(args.host, args.port)
-    print(f"织造排梭后端运行于 http://{args.host}:{args.port}")
+    httpd = make_server(args.host, args.port, data_dir=args.data_dir)
+    print(f"织造工坊后端运行于 http://{args.host}:{args.port} "
+          f"（裁样数据目录: {args.data_dir}）")
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
