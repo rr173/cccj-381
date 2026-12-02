@@ -28,6 +28,23 @@
   GET  /tickets/{id}                   裁切单查询
   POST /tickets/{id}/report            报告 cut / uncut（同编号同结果重送幂等）
   GET  /quarantine                     已隔离裁出记录查询
+
+协作改稿与试织发布路由（loom.drafts）：
+  POST /patterns                       用既有行/[区域,颜色]格式创建图样初稿
+  GET  /patterns                       图样列表
+  GET  /patterns/{id}                  图样详情（当前版本 + 版本/试织/发布摘要）
+  GET  /patterns/{id}/versions/{v}     查询指定版本草稿（不传版本=当前）
+  POST /patterns/{id}/revisions        交回一批修改（带 base_version，整批合并/冲突拒绝）
+  POST /patterns/{id}/trials           对指定版本+夹具+拍数上限模拟试织（成功/阻塞留档）
+  GET  /patterns/{id}/trials           该图样的试织记录
+  GET  /trials/{tid}                   试织记录详情
+  POST /patterns/{id}/publications     用仍为当前版本的成功试织发布（冻结参数）
+  GET  /patterns/{id}/publications     该图样的发布记录
+  GET  /publications                   全部发布记录
+  GET  /publications/{pid}             发布详情（冻结图样/夹具/拍数上限）
+
+  POST /sessions 除原有直接提交 fixture+pattern 外，还支持
+  {"publish_id": "PUB-..."} 凭发布编号开机，使用试织时冻结的参数。
 """
 from __future__ import annotations
 
@@ -41,6 +58,7 @@ from urllib.parse import urlparse
 
 from .brute import brute_force, crosscheck_random
 from .cutting import CutError, CuttingService
+from .drafts import DraftError, DraftService
 from .model import LoomError, parse_fixture, parse_pattern
 from .session import InfeasibleError, Session
 from .solver import solve
@@ -53,9 +71,10 @@ class ServerState:
     def __init__(self, data_dir: str | None = None) -> None:
         self.lock = threading.RLock()
         self.sessions: Dict[str, Session] = {}
-        # data_dir=None 时裁样状态只在内存（测试用）；给目录则原子落盘，
-        # 重启后从 cutting_state.json 恢复全部已受理裁样业务。
+        # data_dir=None 时裁样/改稿状态只在内存（测试用）；给目录则原子落盘，
+        # 重启后从 cutting_state.json / draft_state.json 恢复全部已受理业务。
         self.cutting = CuttingService(data_dir=data_dir)
+        self.drafts = DraftService(data_dir=data_dir)
 
 
 STATE = ServerState()
@@ -115,6 +134,11 @@ class Handler(BaseHTTPRequestHandler):
             status, body = 422, {"error": str(exc), "blocker": exc.blocker}
         except CutError as exc:
             status, body = exc.status, {"error": str(exc)}
+        except DraftError as exc:
+            body: Dict[str, Any] = {"error": str(exc)}
+            if exc.conflicts:
+                body["conflicts"] = exc.conflicts
+            status = exc.status
         except LoomError as exc:
             status, body = 400, {"error": str(exc)}
         except (TypeError, ValueError) as exc:
@@ -139,6 +163,9 @@ class Handler(BaseHTTPRequestHandler):
                          "rolls": len(cut.rolls),
                          "orders": len(cut.orders),
                          "tickets": len(cut.tickets),
+                         "patterns": len(state.drafts.drafts),
+                         "trials": len(state.drafts.trials),
+                         "publications": len(state.drafts.publications),
                          "persistence": cut.data_dir or "memory"}
 
         # -------------------------------------------------------- 裁样：布卷
@@ -217,11 +244,104 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and path == "/quarantine":
             return 200, {"quarantined_cuts": cut.quarantined()}
 
+        # -------------------------------------------------- 协作改稿：图样
+        drf = state.drafts
+
+        if method == "POST" and path == "/patterns":
+            view = drf.create_draft(data.get("pattern"),
+                                    draft_id=data.get("id"))
+            return 201, view
+
+        if method == "GET" and path == "/patterns":
+            return 200, {"patterns": drf.list_drafts()}
+
+        if method == "GET" and path == "/publications":
+            return 200, {"publications": drf.list_publications()}
+
+        if method == "GET" and path == "/trials":
+            return 200, {"trials": [drf.trial_view(t)
+                                    for t in sorted(drf.trials.values(),
+                                                    key=lambda t: t.created_at)]}
+
+        # /patterns/{id} 与 /patterns/{id}/{sub}[/{v}]
+        if len(parts) >= 2 and parts[0] == "patterns":
+            pid = parts[1]
+            if len(parts) == 2:
+                if method == "GET":
+                    return 200, drf.draft_detail(pid)
+                return _json_error(405, f"{path} 只支持 GET")
+            sub = parts[2]
+            if sub == "revisions" and len(parts) == 3:
+                if method != "POST":
+                    return _json_error(405, f"{path} 只支持 POST")
+                return 201, drf.submit_revision(
+                    pid, data.get("base_version"), data.get("operations"))
+            if sub == "versions" and len(parts) == 4:
+                if method != "GET":
+                    return _json_error(405, f"{path} 只支持 GET")
+                try:
+                    version = int(parts[3])
+                except ValueError:
+                    raise LoomError(f"版本号必须是整数: {parts[3]!r}")
+                return 200, drf.version_detail(pid, version)
+            if sub == "trials" and len(parts) == 3:
+                if method == "POST":
+                    return 201, drf.record_trial(pid, data)
+                if method == "GET":
+                    d = drf.get_draft(pid)
+                    return 200, {"draft_id": pid,
+                                 "trials": [drf.trial_view(t)
+                                            for t in sorted(d.trials.values(),
+                                                             key=lambda x: x.created_at)]}
+                return _json_error(405, f"{path} 只支持 GET/POST")
+            if sub == "publications" and len(parts) == 3:
+                if method == "POST":
+                    return 201, drf.publish(pid, data)
+                if method == "GET":
+                    d = drf.get_draft(pid)
+                    return 200, {"draft_id": pid,
+                                 "publications": [drf.publication_view(p)
+                                                  for p in sorted(
+                                                      d.publications.values(),
+                                                      key=lambda x: x.created_at)]}
+                return _json_error(405, f"{path} 只支持 GET/POST")
+
+        if len(parts) == 2 and parts[0] == "trials":
+            if method == "GET":
+                return 200, drf.trial_detail(parts[1])
+            return _json_error(405, f"{path} 只支持 GET")
+
+        if len(parts) == 2 and parts[0] == "publications":
+            if method == "GET":
+                return 200, drf.publication_detail(parts[1])
+            return _json_error(405, f"{path} 只支持 GET")
+
         # -------------------------------------------------------- 织机既有路由
         if method == "POST" and path == "/sessions":
             sid = str(data.get("id") or uuid.uuid4().hex[:12])
             if sid in state.sessions:
                 return _json_error(409, f"会话 ID 已存在: {sid}")
+            publish_id = data.get("publish_id")
+            if publish_id is not None:
+                # 发布编号开机：使用试织时冻结的图样/夹具/拍数上限，
+                # 不随后来的草稿版本或发布改动。
+                if "fixture" in data or "pattern" in data:
+                    raise LoomError(
+                        "凭发布编号开机（publish_id）与直接提交 fixture/pattern "
+                        "开会话是两种互斥用法，不要同时提供")
+                pub = drf.get_publication(str(publish_id))
+                # 发布只可能来自成功试织；同参数重解必然可行，若仍无解会由
+                # 路由层统一映射为 422 + blocker。
+                sess = Session(sid, pub.fixture, pub.pattern,
+                               horizon=pub.horizon)
+                state.sessions[sid] = sess
+                plan = sess.current_plan()
+                return 201, {"session_id": sid,
+                             "status": sess.status,
+                             "initial_plan": plan.to_json(),
+                             "publish_id": pub.publish_id,
+                             "pattern_draft_id": pub.draft_id,
+                             "pattern_version": pub.version}
             horizon = data.get("horizon")
             try:
                 sess = Session(sid, data["fixture"], data["pattern"],
@@ -313,8 +433,9 @@ def main() -> None:
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--data-dir", default=os.environ.get("WEAVING_CUT_DATA",
                                                         DEFAULT_DATA_DIR),
-                   help="裁样业务持久化目录（重启恢复）；"
-                        "也可用环境变量 WEAVING_CUT_DATA")
+                   help="业务持久化目录（裁样 cutting_state.json 与协作改稿 "
+                        "draft_state.json，重启恢复）；也可用环境变量 "
+                        "WEAVING_CUT_DATA")
     args = ap.parse_args()
     httpd = make_server(args.host, args.port, data_dir=args.data_dir)
     print(f"织造工坊后端运行于 http://{args.host}:{args.port} "

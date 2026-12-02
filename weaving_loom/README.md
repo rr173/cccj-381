@@ -1,10 +1,13 @@
-# 织造工坊实训机：按拍排梭、断点继续与裁样后端
+# 织造工坊实训机：按拍排梭、断点继续、裁样后端与协作改稿/试织发布
 
 本地 HTTP 后端，不接硬件。织机侧实现按拍排梭求解、三级排序择优、无解阻塞定位、
 逐拍回执事实纪律、暂停累计核对、换梭与恢复规划，并附带小织机穷举对照验证。
 裁样侧（`loom/cutting.py`）实现布卷登记（绑定已完成会话与矩形格图）、订单样片
 补排（最大份数 + 字典序落点）、裁切单领取与结果报告（幂等/矛盾拒绝）、矩形疵区
 处理（占用撤销/裁出隔离）、领单与报疵的并发先后，以及原子落盘的重启恢复。
+协作改稿侧（`loom/drafts.py`）实现图样多版本、离线编辑批次的身份化三方合并与
+整批冲突拒绝、指定版本+夹具的模拟试织留档、成功试织冻结发布，以及实训机凭发布
+编号开机（参数冻结），全部记录原子落盘、重启可续。
 
 ## 领域规则
 
@@ -115,6 +118,105 @@
   织机会话本身仍为内存态（沿用既有设计），但布卷登记时已快照颜色与格图，
   裁样业务不依赖会话后续存活。
 
+## 协作改稿与试织发布规则（`loom/drafts.py`）
+
+### 图样初稿与版本
+
+- 图样（`/patterns`）只保存图样本体：沿用既有**行 + `[区域, 颜色]`**格式
+  （与 `/sessions`、`/solve` 的 `pattern` 完全同一套 `parse_pattern` 校验：
+  非空数组、每行是单元数组、同一行内区域不得重复）。
+- `POST /patterns` 用 `{id?, pattern}` 建初稿，得到 **v1**；之后每次被受理的
+  交回批次都追加一个新版本（版本号单调递增），即使合并结果与当前内容一模一样
+  （收敛合并或原样改回）也产生新版本——版本代表一次交稿事件。
+- 每一行都有跨版本稳定的**行身份 `row_id`**（与行号无关）：移动不改身份，
+  删行才消失；查询版本时响应里的 `row_ids` 与 `pattern` 行平行。
+- `GET /patterns/{id}` 取当前版本与全部版本/试织/发布摘要；
+  `GET /patterns/{id}/versions/{v}` 取指定版本（含原始批次、逐操作解析与落账事件）。
+
+### 交回批次与合并语义
+
+`POST /patterns/{id}/revisions`，请求体 `{"base_version": <编辑时看到的版本>,
+"operations": [ ... ]}`。`base_version` 必须是该图样曾存在的版本（旧稿可直接
+交回，无需先取最新稿）。四种操作的行号全部是**基准版本坐标、从零开始**：
+
+| 操作 | JSON | 定位含义 |
+| --- | --- | --- |
+| 改色 | `{"op":"recolor","row":i,"zone":z,"color":"C"}` | 基准第 `i` 行中已有区域 `z` 改色 |
+| 删除整行 | `{"op":"delete","row":i}` | 删除基准第 `i` 行 |
+| 插入一行 | `{"op":"insert","position":p,"row":[[z,c],...]}` | 插到基准第 `p` 行**紧前方**；`p=基准行数` 表示追加末尾 |
+| 移动一行 | `{"op":"move","row":i,"before":p}` | 把基准第 `i` 行移到基准第 `p` 行紧前方；`p=基准行数` 表示移到末尾 |
+
+- 批次**按给出的顺序应用**，但所有行号/定位先解析成基准版本的行身份：
+  定位不随本批前面操作造成的行号增减而偏移。例：基准 `[R0,R1,R2]`，批次先
+  `move row 0 before 2`（当前变 `[R1,R0,R2]`）再 `insert position 1`，
+  插入锚点仍是基准行 1（R1），而不是移位后的下标 1（R0）。
+- 本批新插入的行没有基准身份，批内任何操作都不能引用它（用超过基准行数的
+  行号引用只会得到基准越界 400；新行要等下次取稿拿到新版本后才能引用）。
+- 同一选项定位行连续插入时，按批内顺序「先来者在前」（每次都插到锚点紧前方）。
+
+**与基准之后已提交交稿的合并（身份化三方合并）：**
+
+- 改色跟着原来的行走：目标行即使被别人显式移动过，改色仍作用在同一 `row_id`
+  上它当前的位置。
+- 插入/移动跟随仍存在的定位行：锚点身份还在当前版本，就按它的当前位置放置；
+  锚点已被删除则冲突。
+- 行身份删除优先于内容：某行删掉后，即使别人插回内容完全相同的一行（新
+  `row_id`），写给旧行身份的改色/删除/移动仍一律 `target_row_deleted` 冲突。
+- 同一色格（`row_id + zone`）在基准之后被改过色：仅当本批要写的颜色与
+  **当前颜色相同**时才可合并（响应 `converged_op_indexes` 标注收敛）；
+  否则 `concurrent_recolor` 冲突，并回传基准色/当前色/本批色与历史改色事件。
+- 要删除的行在基准之后**被改过色**（`delete_row_recolored`）或**被显式移动
+  过**（`delete_row_moved`）→ 冲突；要移动的源行在基准之后已被显式移动过
+  （`move_row_already_moved`）→ 冲突。
+- 冲突一次性收集本批**全部**问题，HTTP `409`，响应 `conflicts[]` 每条含
+  `code`、`op_index`、原始 `op`、`base_location`（原稿位置）、`row_id` 与
+  `detail`；**整批不生效**（先在副本上计算，全部通过才追加版本）。
+- 提交前对应用整批后的图样再跑一次既有 `parse_pattern` 格式闸门；任何非法
+  形状（含插入行内区域重复）返回 400/409 且不落版本。
+
+### 模拟试织与发布
+
+- `POST /patterns/{id}/trials`：`{"version"?（默认当前）, "fixture": {...},
+  "horizon"?（拍数上限，正整数；省略走求解器默认）, "trial_id"?}`。
+  直接调用现有 `loom.solver.solve`（与 `/solve`、开会话同一求解与排序），
+  返回 `201` 且记录 `status: "success" | "blocked"` 与完整 `result`
+  （成功含计划/换线数/末拍；阻塞含 `blocker`）。试织记录与夹具原样快照落盘，
+  可用 `GET /trials/{tid}`、`GET /patterns/{id}/trials` 查询。
+- `POST /patterns/{id}/publications`：`{"trial_id", "publish_id"?}`。发布闸门：
+  1. 试织必须存在且属于该图样；2. `status=success`（阻塞试织 409）；
+  3. **试织所属版本必须仍是当前版本**——稿子一旦交回产生新版本，旧试织立即
+     过期（即使新版本内容与旧版一模一样，也必须对新版本重新试织）；
+  4. 一条成功试织只能发布一次；发布编号不可重复。
+- 发布记录 `PUB-*` **冻结**试织时的 `pattern`（该版本图样）、`fixture`
+  （夹具 JSON 快照）与 `horizon`（拍数上限）；此后草稿改版、再发布都不改变
+  已有发布。`GET /publications`、`GET /publications/{id}`、
+  `GET /patterns/{id}/publications` 可查。
+
+### 凭发布编号开机
+
+- 既有 `POST /sessions` 新增互斥的发布模式：
+  `{"id"?: 会话ID, "publish_id": "PUB-..."}` → 服务端取出发布快照，用冻结的
+  夹具/图样/拍数上限构造 `Session`（立即求解并下达初始计划；无解会按既有
+  规则返回 422 + blocker，正常发布只可能来自成功试织）。响应额外带
+  `publish_id`、`pattern_draft_id`、`pattern_version`。
+- 发布开机后的会话与发布快照、草稿后续版本完全独立；旧发布在草稿多次改版、
+  服务重启后仍可正常开机并跑完。
+- 原有 `{"id"?, "fixture": {...}, "pattern": [...], "horizon"?}` 直接提交
+  图样开会话的用法原样保留；两种模式同时提供 `publish_id` 与 `fixture/pattern`
+  返回 400；未知发布编号 404。
+
+### 并发与持久化
+
+- 所有 HTTP 路由仍在每服务实例 `ServerState.lock`（RLock）内分派；
+  `DraftService` 另有同一把业务锁串行化「冲突检查 + 副本合并 + 追加版本 +
+  落盘」，并发交稿一律按**同一份最新草稿**判定（测试含 12 线程同基准不同
+  颜色交稿：恰好 1 批 201、11 批 409；12 线程同试织并发发布：恰好 1 张）。
+- 改稿状态每次变更后原子写入 `<data-dir>/draft_state.json`
+  （临时文件 + `os.replace` + fsync），与裁样状态文件并列。启动自动加载：
+  重启后图样版本、行身份、批次审计、试织记录、发布快照均可查询，可继续向
+  已有图样交回旧稿，也可凭旧发布编号开机（`examples/collab_demo.py` 含
+  真实子进程重启演练）。`data_dir=None` 时为纯内存（测试用）。
+
 ## 运行
 
 依赖：仅 Python 3.11 标准库。
@@ -130,9 +232,16 @@ PYTHONPATH=. python3 demo.py
 # -> 领单 -> 重启进程 -> 报疵/报告/隔离/补裁/幂等重送（约 1 秒，每次全新临时目录）
 python3 examples/cutting_demo.py
 
-# 全部测试（织机 32 + 裁样 30，含 HTTP 争抢、报疵补裁、重启回报同一工单、
-# 以及把子进程示例跑一遍）
-PYTHONPATH=. python3 -m unittest tests.test_loom tests.test_cutting -v
+# 协作改稿/试织发布可复跑 HTTP 示例：真实子进程起服务 -> 初稿/试织/发布
+# -> 旧发布开机织完 -> 两批旧稿身份化合并 -> 冲突整批拒绝 -> 收敛合并
+# -> 过期试织发布被拒 -> 重启 -> 查记录/交旧稿/旧发布再开机（约 5 秒）
+python3 examples/collab_demo.py
+
+# 全部测试（织机 32 + 裁样 30 + 协作改稿/试织发布 40，
+# 含 HTTP 争抢、冲突合并、重启恢复、并发交稿/发布与两个子进程示例）
+PYTHONPATH=. python3 -m unittest tests.test_loom tests.test_cutting tests.test_collab -v
+# 只跑协作改稿模块
+PYTHONPATH=. python3 -m unittest tests.test_collab -v
 ```
 
 > 说明：本仓库代码可在 `python3 -I` 隔离模式下导入运行（仅用标准库）；
@@ -143,7 +252,7 @@ PYTHONPATH=. python3 -m unittest tests.test_loom tests.test_cutting -v
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| POST | `/sessions` | 创建会话并下达初始计划（无解返回 422 + blocker） |
+| POST | `/sessions` | 创建会话并下达初始计划（无解返回 422 + blocker）；除 `fixture+pattern` 直接提交外，支持 `{"publish_id": "PUB-..."}` 凭发布编号用冻结参数开机 |
 | POST | `/sessions/{id}/dispatch` | 下一拍计划下达（不算已织） |
 | POST | `/sessions/{id}/receipts` | 逐拍实际回执 |
 | POST | `/sessions/{id}/pause` | 暂停，可带完整累计记录 |
@@ -155,6 +264,18 @@ PYTHONPATH=. python3 -m unittest tests.test_loom tests.test_cutting -v
 | GET | `/sessions/{id}/recovery` | 恢复方案查询 |
 | POST | `/solve` | 一次性排梭求解 |
 | POST | `/crosscheck` | 小织机穷举对照（可传夹具/图样，或随机批量） |
+| POST | `/patterns` | 创建图样初稿 `{id?, pattern}`（既有行/[区域,颜色]格式） |
+| GET | `/patterns` | 图样列表（当前版本/行数/试织/发布计数） |
+| GET | `/patterns/{id}` | 图样详情：当前版本（含 row_ids）+ 版本/试织/发布摘要 |
+| GET | `/patterns/{id}/versions/{v}` | 查询指定版本草稿（含原始批次与合并解析） |
+| POST | `/patterns/{id}/revisions` | 交回一批修改 `{base_version, operations[]}`；成功 201 出新版本，冲突 409 + `conflicts[]` 整批不生效 |
+| POST | `/patterns/{id}/trials` | 模拟试织 `{version?, fixture, horizon?, trial_id?}`；201 记录 success/blocked + 求解结果 |
+| GET | `/patterns/{id}/trials` | 该图样全部试织记录 |
+| GET | `/trials/{tid}` | 试织记录详情（含夹具快照与结果） |
+| POST | `/patterns/{id}/publications` | 发布 `{trial_id, publish_id?}`：仅当前版本的成功试织可发布，冻结图样/夹具/上限 |
+| GET | `/patterns/{id}/publications` | 该图样全部发布记录 |
+| GET | `/publications` | 全部发布记录 |
+| GET | `/publications/{pid}` | 发布详情（冻结的 pattern/fixture/horizon） |
 | POST | `/rolls` | 登记布卷：`{id?, session_id, grid}`，格图填区域号/`null` |
 | GET | `/rolls` / `/rolls/{id}` | 布卷列表 / 详情（格图、颜色快照、疵区） |
 | POST | `/rolls/{id}/defects` | 报矩形疵区 `{row0,col0,row1,col1,reason?}` |
@@ -200,6 +321,68 @@ curl -s localhost:8080/orders/ORD-1
 curl -s localhost:8080/quarantine
 ```
 
+### 协作改稿与发布调用示例（curl）
+
+```bash
+# 0) 启动服务（改稿/试织/发布状态持久化到 ./data/draft_state.json）
+PYTHONPATH=. python3 -m loom.server --host 127.0.0.1 --port 8080
+
+# 1) 用既有行/[区域,颜色]格式建初稿 v1（单梭 R 链，区域 1..3）
+curl -s -X POST localhost:8080/patterns -H 'Content-Type: application/json' -d '{
+  "id": "PAT-1",
+  "pattern": [[[1,"R"]], [[2,"R"]], [[3,"R"]]] }'
+
+# 2) 编辑员对指定版本 + 夹具 + 拍数上限做模拟试织（成功/阻塞都留档）
+curl -s -X POST localhost:8080/patterns/PAT-1/trials \
+  -H 'Content-Type: application/json' -d '{
+  "trial_id": "TR-1", "version": 1, "horizon": 10,
+  "fixture": {"shuttles":[{"id":"S1","color":"R","position":0,"thread":8,"capacity":8}],
+    "gates":[{"id":"G1","shuttle":"S1","src":0,"dst":1,"beats":[1,2,3,4,5,6,7,8,9,10]},
+             {"id":"G2","shuttle":"S1","src":1,"dst":2,"beats":[1,2,3,4,5,6,7,8,9,10]},
+             {"id":"G3","shuttle":"S1","src":2,"dst":3,"beats":[1,2,3,4,5,6,7,8,9,10]}],
+    "conflicts":[]}}'
+
+# 3) 只有仍为当前版本的成功试织能发布；发布编号冻结图样/夹具/上限
+curl -s -X POST localhost:8080/patterns/PAT-1/publications \
+  -H 'Content-Type: application/json' \
+  -d '{"trial_id":"TR-1","publish_id":"PUB-OLD"}'
+
+# 4) 离线编辑交回基于 v1 的一批修改（行号/定位均按 v1 从零开始）：
+#    把第 0 行移到第 2 行之前；在基准第 1 行前插入新行；给基准第 2 行区域 3 改色
+curl -s -X POST localhost:8080/patterns/PAT-1/revisions \
+  -H 'Content-Type: application/json' -d '{
+  "base_version": 1,
+  "operations": [
+    {"op":"move","row":0,"before":2},
+    {"op":"insert","position":1,"row":[[4,"R"]]},
+    {"op":"recolor","row":2,"zone":3,"color":"R"} ]}'
+
+# 5) 旧稿批次与最新稿冲突时返回 409，conflicts 逐条指出操作序号与原稿位置，
+#    整批不生效（例如：删除的行在 v2 已被显式移动 -> delete_row_moved）
+curl -s -i -X POST localhost:8080/patterns/PAT-1/revisions \
+  -H 'Content-Type: application/json' -d '{
+  "base_version": 1,
+  "operations": [{"op":"delete","row":0}]}'
+
+# 6) 查询当前 / 指定版本
+curl -s localhost:8080/patterns/PAT-1
+curl -s localhost:8080/patterns/PAT-1/versions/1
+
+# 7) 实训机凭发布编号开机（使用试织时冻结的参数，不受后续改稿影响），
+#    之后照常 dispatch / receipts 跑到 completed
+curl -s -X POST localhost:8080/sessions -H 'Content-Type: application/json' \
+  -d '{"id":"train-sess-1","publish_id":"PUB-OLD"}'
+
+# 8) 查询试织与发布记录
+curl -s localhost:8080/patterns/PAT-1/trials
+curl -s localhost:8080/publications/PUB-OLD
+```
+
+> 完整可复跑的端到端剧情（含两名离线编辑的身份化合并、五条冲突、收敛合并、
+> 过期试织、子进程重启后交旧稿与旧发布开机）见
+> `python3 examples/collab_demo.py`；其断言由
+> `tests/test_collab.py::TestCollabDemoScript` 自动执行。
+
 ## 模块
 
 - `loom/model.py`：领域模型、夹具/图样解析、逐拍合法性兑现。
@@ -208,6 +391,14 @@ curl -s localhost:8080/quarantine
 - `loom/brute.py`：独立穷举器与随机夹具生成，交叉验证求解器最优性。
 - `loom/cutting.py`：裁样领域——格图登记校验、最大份数/字典序补排求解、
   占用/裁切单/报告状态机、疵区三分支、领单-报疵并发串行化、JSON 原子持久化。
-- `loom/server.py`：线程化本地 HTTP 适配器（织机 + 裁样路由、`--data-dir`）。
+- `loom/drafts.py`：协作改稿与试织发布领域——图样多版本与稳定行身份、
+  批次解析与基准坐标、身份化三方合并与冲突收集（整批原子）、试织求解留档、
+  发布闸门与参数冻结、`draft_state.json` 原子持久化与重启恢复。
+- `loom/server.py`：线程化本地 HTTP 适配器（织机 + 裁样 + 改稿/试织/发布路由、
+  `/sessions` 支持 `publish_id` 开机、`--data-dir`）。
 - `examples/cutting_demo.py`：可复跑的裁样 HTTP 端到端示例（含子进程重启）。
+- `examples/collab_demo.py`：可复跑的协作改稿/试织发布 HTTP 端到端示例
+  （成功合并、冲突整批拒绝、收敛、过期闸门、重启续交与旧发布开机）。
 - `tests/test_cutting.py`：裁样 30 个测试（争抢、报疵补裁、重启回报同单等）。
+- `tests/test_collab.py`：协作改稿/试织发布 40 个测试（合并身份语义、全部冲突
+  规则、试织/发布闸门、发布开机跑通、并发交稿/发布、重启持久化、子进程示例）。
